@@ -28,6 +28,12 @@
         }
       ],
       "expo-status-bar"
-    ]
+    ],
+    "owner": "falemaster",
+    "extra": {
+      "eas": {
+        "projectId": "e8f84968-2f20-498e-850a-ae5d3b84e020"
+      }
+    }
   }
 }
