@@ -1,7 +1,8 @@
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Linking,
   Pressable,
   StyleSheet,
@@ -12,7 +13,17 @@ import { WebView } from 'react-native-webview';
 import type {
   ShouldStartLoadRequest,
   WebViewHttpErrorEvent,
+  WebViewMessageEvent,
 } from 'react-native-webview/lib/WebViewTypes';
+
+import {
+  clearBadge,
+  EMPTY_PUSH_STATE,
+  Notifications,
+  pathFromNotificationData,
+  readPushState,
+  type PushState,
+} from './push';
 
 // Le type par défaut du composant (WebView<undefined>) réduit ses props à never.
 type Shell = WebView<{}>;
@@ -25,9 +36,41 @@ const APP_HOSTS = ['notariact.com', 'www.notariact.com'];
 const USER_AGENT_TAG = 'NotariactApp/1.0 (ios)';
 
 const NATIVE_FLAG = `
-  window.NotariactNative = { platform: 'ios', shell: 'expo', version: '1.0.0' };
+  window.NotariactNative = { platform: 'ios', shell: 'expo', version: '1.1.0' };
   true;
 `;
+
+// Transmet l'état des notifications au site (objet + événement "notariact:push").
+function pushStateScript(state: PushState): string {
+  const json = JSON.stringify(state);
+  return `
+    (function () {
+      try {
+        window.NotariactNative = window.NotariactNative || {};
+        window.NotariactNative.push = ${json};
+        window.dispatchEvent(new CustomEvent('notariact:push', { detail: ${json} }));
+      } catch (e) {}
+    })();
+    true;
+  `;
+}
+
+// Ouvre un écran du site : navigation interne si le site l'expose, sinon rechargement.
+function navigateScript(path: string): string {
+  const json = JSON.stringify(path);
+  return `
+    (function () {
+      try {
+        if (typeof window.__notariactNavigate === 'function') {
+          window.__notariactNavigate(${json});
+        } else {
+          window.location.assign(${json});
+        }
+      } catch (e) {}
+    })();
+    true;
+  `;
+}
 
 function hostOf(url: string): string | null {
   const match = /^https?:\/\/([^/?#:]+)/i.exec(url);
@@ -38,6 +81,91 @@ export default function App() {
   const webRef = useRef<Shell>(null);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  const loadedRef = useRef(false);
+  const pushRef = useRef<PushState>(EMPTY_PUSH_STATE);
+  const pendingPathRef = useRef<string | null>(null);
+  const handledRef = useRef<string | null>(null);
+
+  const sendPushState = useCallback(async (ask: boolean) => {
+    pushRef.current = await readPushState(ask);
+    if (loadedRef.current) {
+      webRef.current?.injectJavaScript(pushStateScript(pushRef.current));
+    }
+  }, []);
+
+  const openPath = useCallback((path: string) => {
+    if (loadedRef.current) {
+      webRef.current?.injectJavaScript(navigateScript(path));
+    } else {
+      // La page n'est pas encore prête : on ouvrira l'écran à la fin du chargement.
+      pendingPathRef.current = path;
+    }
+  }, []);
+
+  const onResponse = useCallback(
+    (response: Notifications.NotificationResponse | null) => {
+      if (!response) return;
+      const id = response.notification.request.identifier;
+      if (handledRef.current === id) return;
+      handledRef.current = id;
+      const path = pathFromNotificationData(response.notification.request.content.data);
+      if (path) openPath(path);
+      // Évite de rouvrir le même écran au prochain lancement.
+      Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+    },
+    [openPath],
+  );
+
+  useEffect(() => {
+    clearBadge();
+    sendPushState(false);
+
+    // App ouverte en touchant une notification.
+    Notifications.getLastNotificationResponseAsync()
+      .then(onResponse)
+      .catch(() => undefined);
+
+    const responses = Notifications.addNotificationResponseReceivedListener(onResponse);
+    const appState = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        clearBadge();
+        // L'utilisateur a pu changer l'autorisation dans Réglages.
+        sendPushState(false);
+      }
+    });
+
+    return () => {
+      responses.remove();
+      appState.remove();
+    };
+  }, [onResponse, sendPushState]);
+
+  const onMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      let message: { type?: unknown } | null = null;
+      try {
+        message = JSON.parse(event.nativeEvent.data);
+      } catch {
+        return;
+      }
+      if (!message || typeof message !== 'object') return;
+      if (message.type === 'push:request') sendPushState(true);
+      else if (message.type === 'push:status') sendPushState(false);
+    },
+    [sendPushState],
+  );
+
+  const onLoadEnd = useCallback(() => {
+    loadedRef.current = true;
+    setReady(true);
+    webRef.current?.injectJavaScript(pushStateScript(pushRef.current));
+    const path = pendingPathRef.current;
+    if (path) {
+      pendingPathRef.current = null;
+      webRef.current?.injectJavaScript(navigateScript(path));
+    }
+  }, []);
 
   const onShouldStart = useCallback((req: ShouldStartLoadRequest) => {
     const { url } = req;
@@ -71,7 +199,11 @@ export default function App() {
         applicationNameForUserAgent={USER_AGENT_TAG}
         injectedJavaScriptBeforeContentLoaded={NATIVE_FLAG}
         onShouldStartLoadWithRequest={onShouldStart}
-        onLoadEnd={() => setReady(true)}
+        onLoadStart={() => {
+          loadedRef.current = false;
+        }}
+        onLoadEnd={onLoadEnd}
+        onMessage={onMessage}
         onError={() => setFailed(true)}
         onHttpError={(e: WebViewHttpErrorEvent) => {
           if (e.nativeEvent.statusCode >= 500) setFailed(true);
